@@ -1,5 +1,10 @@
 FROM python:3.12-slim
 
+# Links the image to this repo on ghcr.io, which lets the repo's Actions token publish it
+LABEL org.opencontainers.image.source="https://github.com/Nakul-krishna-R/Fraud-Detection-in-Financial-Transactions" \
+      org.opencontainers.image.description="BankSim LightGBM fraud scoring API" \
+      org.opencontainers.image.licenses="MIT"
+
 # LightGBM needs the OpenMP runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
