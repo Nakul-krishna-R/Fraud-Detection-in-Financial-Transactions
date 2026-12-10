@@ -68,9 +68,8 @@ def test_score_rejects_missing_field():
 def test_features_match_training_definitions():
     """Serving features must equal features.engineer() for one customer's history.
 
-    engineer() sorts by customer before computing counters, so we compare the
-    first customer (C1) only, and give the second customer (needed because
-    engineer() fails on a single customer) its own merchant.
+    A second customer with its own merchant is included so the rolling code
+    runs over more than one group; only C1's rows are compared.
     """
     steps = [0, 0, 1, 5, 23, 24, 25, 48, 48, 60]
     amounts = [10.0, 30.0, 5.0, 100.0, 7.5, 12.0, 12.0, 300.0, 1.0, 40.0]
@@ -85,17 +84,25 @@ def test_features_match_training_definitions():
     snap = {"customer_codes": {"C1": 0}, "merchant_codes": {"M1": 0, "M2": 1, "M3": 2}}
     state = api.FeatureState(snap)
     cols = ["time_since_last_txn", "is_night_txn", "txn_count_1h", "txn_amount_sum_24h",
-            "pair_txn_count_sofar", "is_first_interaction",
+            "amount_zscore_24h", "pair_txn_count_sofar", "is_first_interaction",
             "cust_txn_count_sofar", "merch_txn_count_sofar"]
     got = pd.DataFrame([state.features(api.Txn(**r)) for r in df.drop(columns="fraud").to_dict("records")])
     np.testing.assert_allclose(got[cols].to_numpy(float), expected[cols].to_numpy(float), rtol=1e-9, atol=1e-9)
 
 
-def test_model_ignores_amount_zscore():
-    """features.engineer() returns 0 for amount_zscore_24h on every row (the
-    groupby.apply result is coerced to NaN, then filled with 0), so the shipped
-    boosters never split on it and the parity test above skips it. If a retrained
-    model starts using this feature, fix engineer() and add it back to that test.
-    """
-    idx = api.FEATURES.index("amount_zscore_24h")
-    assert all(b.feature_importance("split")[idx] == 0 for b in api.boosters)
+
+def test_merchant_counter_is_chronological():
+    """merch_txn_count_sofar must count in time order across customers, the
+    only order a live service can reproduce (an earlier engineer() counted
+    in customer ID order)."""
+    df = pd.DataFrame({"step": [0, 1, 2, 3], "customer": ["C9", "C1", "C9", "C1"],
+                       "age": "3", "gender": "F", "zipcodeOri": "28007", "merchant": "M1",
+                       "zipMerchant": "28007", "category": "es_food",
+                       "amount": [1.0, 2.0, 3.0, 4.0], "fraud": 0})
+    out = engineer(df).sort_values("step")
+    assert out["merch_txn_count_sofar"].tolist() == [1, 2, 3, 4]
+
+
+def test_served_feature_list_matches_model():
+    assert all(b.num_feature() == len(api.FEATURES) for b in api.boosters)
+    assert "step" not in api.FEATURES   # dropped: live steps are always beyond training range

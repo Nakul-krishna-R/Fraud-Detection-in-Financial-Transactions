@@ -66,7 +66,7 @@ python tools/run_demo.py
 ### Highlights
 
 - Evaluated multiple classifiers — including Logistic Regression, Random Forest, XGBoost, and LightGBM — before finalizing **a tuned LightGBM ensemble with a 0.05 undersampling ratio**, which achieved the best balance of precision, recall, and latency.
-- Engineered 39 behavioral and temporal features such as rolling z-scores, transaction velocity, and customer–merchant familiarity.
+- Engineered behavioral and temporal features (38 in the served model) such as rolling z-scores, transaction velocity, and customer–merchant familiarity.
 - Compared **four imbalance-aware techniques**:
   1. Weighted LightGBM (Optuna-tuned)
   2. Easy-negative undersampled LightGBM ensemble (×5)
@@ -455,37 +455,52 @@ flowchart LR
     reg --> aca[Azure Container Apps<br/>North Europe, 0 to 1 replica]
     client[Client] -->|HTTPS POST /score| aca
     subgraph container[Container: FastAPI + uvicorn]
-        api[Validation<br/>pydantic] --> feat[Feature state<br/>seeded from serving_state.json] --> model[5 x LightGBM boosters<br/>mean probability, threshold 0.737]
+        api[Validation<br/>pydantic] --> feat[Feature state<br/>seeded from serving_state.json] --> model[5 x LightGBM boosters<br/>mean probability, threshold 0.804]
     end
     aca --- container
 ```
 
-### What changed in the serving code, and why
+### Served model: time split retrain
 
-Replaying the out of time test window (118,638 transactions after the 80th percentile of `step`, 1,280 frauds) through the original API feature code showed that the deployed service did not reproduce the training features:
+The model behind the API was retrained with `tools/train_time_split.py` (also `banksim-train`): train on `step` up to the 70th percentile (417,848 rows), choose the threshold on the next 10% (58,157 rows, highest recall at 90% precision), and report once on the last 20% (118,638 rows, 1,280 frauds). `step` itself is no longer a feature: live traffic always has later hours than training, and dropping it cost nothing on validation (AUPRC 0.9415 without, 0.9393 with).
 
-| Scoring path | AUPRC | AUROC | Flagged at threshold |
-|---|---|---|---|
-| Training features (`features.engineer`) | 0.986 | 1.000 | 1,296 |
-| Original API code, fresh process | 0.685 | 0.985 | 8,530 |
-| Original API code, warmed on all earlier history | 0.738 | 0.989 | 6,828 |
-| New API code, no snapshot | 0.203 | 0.964 | 25 |
-| **New API code, state seeded from snapshot (what the container runs)** | **0.958** | **0.999** | **1,152** |
+| Out of time test (step > 147) | Value |
+|---|---|
+| AUPRC / AUROC | **0.944** / 0.999 |
+| Threshold (chosen on validation) | 0.804 |
+| Frauds caught | 1,024 of 1,280 (recall 0.80) |
+| False alarms | 81 (precision 0.93) |
+| Same test replayed through the API code with the shipped state | AUPRC 0.944, identical 1,105 flags |
 
-Reproduce with `python tools/serving_skew_check.py` (needs the BankSim CSV in `data/`).
+Full numbers for both variants are in `models/metrics.json`. This is lower than the 0.958 in the Evaluation section above, which belongs to a different model (`tools/model_comparison.py`, never saved) and used the earlier feature code.
 
-Causes and fixes:
+### What was wrong, and what changed
 
-1. **ID encoding.** Training encodes `customer` and `merchant` as pandas category codes (0 to 49 for merchants); the API used 32 bit MD5 hashes. `merchant` is the third most important feature by gain. The API now maps IDs to the training codes; unseen IDs get code -1.
-2. **Counters starting at zero.** `merch_txn_count_sofar` (second by gain) and the other counters restarted at zero in every new process, which with scale to zero means every cold start. `tools/build_serving_state.py` now writes `models/serving_state.json` (ID maps, counters, last 24 hours per customer) and the API loads it at startup.
-3. **Window boundaries.** The API's 1 hour and 24 hour windows included the boundary hour; pandas `rolling("1h")` excludes it. Fixed, and covered by a parity test against `features.engineer`.
-4. **Input validation.** `age`, `gender` and `category` are now restricted to the values seen in training, `amount` and `step` must be non negative, and unknown fields are rejected (HTTP 422). Previously an unknown category was silently scored as the baseline category.
+Replaying the same test window through the **original** API and model showed that the service did not reproduce the training features:
 
-Two problems sit in the training code, not the API, and are documented rather than fixed here:
+| Scoring path (original model) | AUPRC | Flagged at threshold |
+|---|---|---|
+| Training features (`features.engineer`) | 0.986 | 1,296 |
+| Original API code, fresh process | 0.685 | 8,530 |
+| Original API code, warmed on all earlier history | 0.738 | 6,828 |
+| Fixed API code, state seeded from snapshot | 0.958 | 1,152 |
 
-* `merch_txn_count_sofar` is computed after sorting by customer, so it counts in customer ID order, not time order (Spearman correlation with `step` within a merchant: 0.005). No live service can reproduce that, which explains most of the remaining gap between 0.986 and 0.958.
-* `amount_zscore_24h` is 0 for every row in training (the `groupby.apply` output is coerced to NaN and filled with 0). The boosters never split on it, so predictions are unaffected. A test guards this.
-* The shipped boosters come from `banksim-train` (`cli.py`), whose "last 20%" validation split is taken after the customer sort, so it is a customer split, not a time split. The out of time AUPRC of 0.958 in the Evaluation section was measured on the model in `tools/model_comparison.py`, which is not the one served.
+The 0.986 was itself inflated (see point 6), so these rows show the size of the serving problem, not the model's real accuracy.
+
+Serving fixes (in `api.py`):
+
+1. **ID encoding.** Training encodes `customer` and `merchant` as pandas category codes (0 to 49 for merchants); the API used 32 bit MD5 hashes. The API now maps IDs to the training codes; unseen IDs get code -1.
+2. **Counters starting at zero.** `merch_txn_count_sofar` and the other counters restarted at zero in every new process, which with scale to zero means every cold start. `tools/build_serving_state.py` writes `models/serving_state.json` (ID maps, counters, last 24 hours per customer) and the API loads it at startup.
+3. **Window boundaries.** The API's 1 hour and 24 hour windows included the boundary hour; pandas `rolling("1h")` excludes it.
+4. **Input validation.** `age`, `gender` and `category` are restricted to the values seen in training, `amount` and `step` must be non negative, and unknown fields are rejected (HTTP 422). Previously an unknown category was silently scored as the baseline category.
+
+Training fixes (in `features.py`, `model.py`, `cli.py`):
+
+5. **Feature order.** `engineer()` sorted by customer before computing counters, so `merch_txn_count_sofar` counted in customer ID order, not time order (Spearman correlation with `step` within a merchant: 0.005, now 1.0). No live service can reproduce that. All counters and windows are now computed in time order.
+6. **Split.** `banksim-train` took its "last 20%" after the customer sort, so it was a customer split, not a time split, and the model had trained on most of the test window. It now splits by `step`.
+7. **Dead feature.** `amount_zscore_24h` was 0 on every row (the `groupby.apply` output was coerced to NaN and filled with 0). It is now computed, and the retrained model uses it.
+
+A parity test checks the API's features against `features.engineer()` row by row, so items 1 to 5 cannot silently come back. Reproduce the table with `python tools/serving_skew_check.py` (needs the BankSim CSV in `data/`).
 
 ### How to run
 
@@ -520,11 +535,11 @@ Endpoints: `POST /score`, `GET /health`, `GET /docs` (OpenAPI). Every response c
 
 | Measurement | Local (uvicorn, same machine) | Azure Container Apps, North Europe |
 |---|---|---|
-| Server side processing, median / p95 | 1.6 ms / 2.0 ms | pending |
-| Client latency over 100 requests, median / p95 | 2.5 ms / 3.0 ms | pending |
+| Server side processing, median / p95 | 1.7 ms / 2.2 ms | pending |
+| Client latency over 100 requests, median / p95 | 2.7 ms / 3.5 ms | pending |
 | First request after scale to zero (cold start) | not applicable | pending |
 | App import and model load | about 0.6 s | |
-| Tests | 11 passing | CI badge above |
+| Tests | 12 passing | CI badge above |
 
 ![Azure health check](assets/images/azure_health.png)
 

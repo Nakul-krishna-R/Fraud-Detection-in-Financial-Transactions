@@ -1,20 +1,20 @@
 {
   "offline": {
-    "auprc": 0.9856,
-    "auroc": 0.9996,
-    "flagged": 1296,
-    "recall_at_thr": 0.9602
+    "auprc": 0.9445,
+    "auroc": 0.999,
+    "flagged": 1105,
+    "recall_at_thr": 0.8
   },
   "api_empty": {
-    "auprc": 0.2028,
-    "auroc": 0.9643,
-    "flagged": 25,
-    "recall_at_thr": 0.0172
+    "auprc": 0.568,
+    "auroc": 0.9865,
+    "flagged": 14,
+    "recall_at_thr": 0.0102
   },
   "api_seeded": {
-    "auprc": 0.9578,
-    "auroc": 0.999,
-    "flagged": 1152,
-    "recall_at_thr": 0.8617
+    "auprc": 0.9444,
+    "auroc": 0.9989,
+    "flagged": 1105,
+    "recall_at_thr": 0.8
   }
 }

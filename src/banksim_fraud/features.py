@@ -1,8 +1,13 @@
 """
 Feature-engineering functions for BankSim
 ----------------------------------------
-Produces temporal + lightweight relational features identical to the
-notebook version used during model development.
+Temporal and lightweight relational features.
+
+All "so far" counters and rolling windows are computed in time order
+(by step, ties kept in file order), which is the only order a live scoring
+service can reproduce. An earlier version sorted by customer first, so
+merch_txn_count_sofar counted in customer ID order, and amount_zscore_24h
+was 0 on every row; both are fixed here.
 """
 import pandas as pd, numpy as np
 from typing import List
@@ -27,8 +32,9 @@ def engineer(df: pd.DataFrame) -> pd.DataFrame:
 
     df = pd.get_dummies(df, columns=["age", "gender", "category"], drop_first=True)
 
-    # ---- temporal & relational -----------------------------------
-    df = df.sort_values(["customer", "step"]).reset_index(drop=True)
+    # ---- chronological order -------------------------------------
+    df["_order"] = np.arange(len(df))
+    df = df.sort_values(["step", "_order"]).reset_index(drop=True)
     df["timestamp"] = pd.to_datetime("2025-01-01") + pd.to_timedelta(df["step"], unit="h")
 
     df["time_since_last_txn"] = (
@@ -36,44 +42,32 @@ def engineer(df: pd.DataFrame) -> pd.DataFrame:
     )
     df["is_night_txn"] = df["timestamp"].dt.hour.between(0, 5).astype(int)
 
-    # 1-hour rolling count
-    df["txn_count_1h"] = (
-        df.groupby("customer", group_keys=False)
-        .apply(lambda g: g.rolling("1h", on="timestamp").amount.count())
-        .reset_index(drop=True)
-        .astype(int)
-    )
+    # rolling windows per customer, right closed: (t - w, t].
+    # groupby().rolling() returns rows grouped by customer, in the order of
+    # `by_cust`, so values are mapped back to df through by_cust.index.
+    by_cust = df.sort_values(["customer", "step", "_order"])
 
-    # 24-hour rolling sum
-    df["txn_amount_sum_24h"] = (
-        df.groupby("customer", group_keys=False)
-        .apply(lambda g: g.rolling("24h", on="timestamp").amount.sum())
-        .reset_index(drop=True)
-    )
+    def roll(window: str):
+        return by_cust.groupby("customer").rolling(window, on="timestamp")["amount"]
 
-    # 24-hour rolling Z-score
-    def z24(g):
-        roll = g.rolling("24h", on="timestamp").amount
-        mu, sd = roll.mean(), roll.std()
-        return np.where(sd > 0, (g["amount"] - mu) / sd, 0.0)
+    def back(s: pd.Series) -> pd.Series:
+        return pd.Series(s.to_numpy(), index=by_cust.index)
 
-    df["amount_zscore_24h"] = (
-        df.groupby("customer", group_keys=False).apply(z24).reset_index(drop=True)
-    )
+    df["txn_count_1h"]       = back(roll("1h").count()).astype(int)
+    df["txn_amount_sum_24h"] = back(roll("24h").sum())
 
-    # relational counts
-    df["pair_txn_count_sofar"] = df.groupby(["customer", "merchant"]).cumcount()
-    df["is_first_interaction"] = (df["pair_txn_count_sofar"] == 0).astype(int)
-    df["cust_txn_count_sofar"]  = df.groupby("customer").cumcount()  + 1
+    mu = back(roll("24h").mean())
+    sd = back(roll("24h").std())          # sample std (ddof=1), NaN for one row
+    z = (df["amount"] - mu) / sd
+    df["amount_zscore_24h"] = z.where(sd > 0, 0.0).fillna(0.0)
+
+    # relational counts, in time order
+    df["pair_txn_count_sofar"]  = df.groupby(["customer", "merchant"]).cumcount()
+    df["is_first_interaction"]  = (df["pair_txn_count_sofar"] == 0).astype(int)
+    df["cust_txn_count_sofar"]  = df.groupby("customer").cumcount() + 1
     df["merch_txn_count_sofar"] = df.groupby("merchant").cumcount() + 1
 
-    # final numeric z-score type fix
-    df["amount_zscore_24h"] = pd.to_numeric(df["amount_zscore_24h"], errors="coerce").fillna(0.0)
-
-    # drop helper
-    df = df.drop(columns=["timestamp"])
-
-    return df
+    return df.drop(columns=["timestamp", "_order"])
 
 # list of numeric/boolean columns after engineering (filled at runtime)
 def feature_list(df: pd.DataFrame) -> List[str]:
