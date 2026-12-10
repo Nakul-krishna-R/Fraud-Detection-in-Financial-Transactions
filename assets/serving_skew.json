@@ -1,0 +1,20 @@
+{
+  "offline": {
+    "auprc": 0.9856,
+    "auroc": 0.9996,
+    "flagged": 1296,
+    "recall_at_thr": 0.9602
+  },
+  "api_empty": {
+    "auprc": 0.2028,
+    "auroc": 0.9643,
+    "flagged": 25,
+    "recall_at_thr": 0.0172
+  },
+  "api_seeded": {
+    "auprc": 0.9578,
+    "auroc": 0.999,
+    "flagged": 1152,
+    "recall_at_thr": 0.8617
+  }
+}

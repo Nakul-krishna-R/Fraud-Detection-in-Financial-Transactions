@@ -1,0 +1,15 @@
+.git
+.github
+.venv
+venv
+data
+assets
+tools
+tests
+Poster.pdf
+models/final_predictions*.csv
+models/model_scores.csv
+models/feature_importance_top10.csv
+**/__pycache__
+.env
+.env.*

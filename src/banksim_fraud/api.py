@@ -1,152 +1,190 @@
 """
-FastAPI micro-service for real-time BankSim fraud scoring
---------------------------------------------------------
-• POST /score  – returns {"fraud_flag": bool, "probability": float}
-• GET  /alive  – health-check
+FastAPI service for real time BankSim fraud scoring.
 
-The request payload contains only the 15 raw BankSim fields.
-This service:
-  1. Re-creates **all 24 engineered features** (temporal + relational).
-  2. Pads missing one-hot columns so every vector has the **39 columns**
-     used in training (loaded from models/features.json).
-  3. Runs the 5-model LightGBM ensemble and applies the locked threshold.
+  POST /score   -> {"fraud_flag": bool, "probability": float}
+  GET  /health  -> model and state metadata (GET /alive kept for the dashboard)
+
+The request carries the raw BankSim fields. The service rebuilds the 39 training
+features with the same definitions as features.engineer():
+
+  * customer / merchant are mapped to the integer codes used in training
+    (from models/serving_state.json); unseen IDs get code -1
+  * per customer, per merchant and per pair counters start from the snapshot
+    in serving_state.json, not from zero, so a cold container sees the same
+    feature ranges the model was trained on
+  * rolling windows are right closed, (t - 1h, t] and (t - 24h, t], and the
+    24 h z-score uses the sample std (ddof=1), matching pandas .rolling()
+
+State lives in process memory: it is per replica and is rebuilt from the
+snapshot on every cold start. See README "Limitations".
 """
+from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from typing import Union, Deque, Tuple, Dict
+import json
+import os
+import threading
+import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
-import hashlib, json, numpy as np, pandas as pd
-import pathlib
+from pathlib import Path
+from typing import Deque, Dict, Literal, Optional, Tuple, Union
 
-from .model import load, classify
-from .features import engineer  # reuse notebook feature logic
+import numpy as np
+from fastapi import FastAPI, Request
+from pydantic import BaseModel, ConfigDict, Field
 
-# ------------------------------------------------------------------
-# Load model & threshold once
+from .config import MODEL_DIR
+from .model import classify, load
+
+__version__ = "0.2.0"
+
+STATE_PATH = Path(os.getenv("SERVING_STATE", MODEL_DIR / "serving_state.json"))
+
 boosters, THRESHOLD = load()
+FEATURES: list[str] = json.loads((MODEL_DIR / "features.json").read_text())
 
-# Load the master feature list saved during training
-MODEL_DIR = pathlib.Path(__file__).resolve().parents[2] / "models"
-with open(MODEL_DIR / "features.json") as f:
-    FEATURES = json.load(f)                  # ordered 39-column schema
+Age = Literal["0", "1", "2", "3", "4", "5", "6", "U"]
+Gender = Literal["E", "F", "M", "U"]
+Category = Literal[
+    "es_barsandrestaurants", "es_contents", "es_fashion", "es_food", "es_health",
+    "es_home", "es_hotelservices", "es_hyper", "es_leisure", "es_otherservices",
+    "es_sportsandtoys", "es_tech", "es_transportation", "es_travel",
+    "es_wellnessandbeauty",
+]
 
-# ------------------------------------------------------------------
-app = FastAPI(title="BankSim Fraud API", version="0.1.0")
 
-# Rolling state for temporal / relational features
-_last_ts: Dict[int, datetime]                       = {}
-_cust_buf: Dict[int, Deque[Tuple[datetime, float]]] = defaultdict(lambda: deque(maxlen=500))
-_pair_cnt: Dict[Tuple[int, int], int]               = defaultdict(int)
-_cust_cnt: Dict[int, int]                           = defaultdict(int)
-_merch_cnt: Dict[int, int]                          = defaultdict(int)
-
-EPOCH = datetime(2025, 1, 1)  # same anchor day used in training
-
-# ------------------------------------------------------------------
-# Helper: stable hash → 32-bit int
-def _hash_id(x) -> int:
-    if isinstance(x, int):
-        return x
-    h = hashlib.md5(str(x).encode()).hexdigest()  # 128-bit hex
-    return int(h[:8], 16)                         # first 32 bits as int
-
-# ------------------------------------------------------------------
-# Pydantic schemas
 class Txn(BaseModel):
-    step:        int
-    customer:    Union[int, str]
-    merchant:    Union[int, str]
-    age:         str
-    gender:      str
-    category:    str
-    amount:      float
-    zipcodeOri:  int = Field(alias="zipcodeOri")
-    zipMerchant: int = Field(alias="zipMerchant")
-    fraud:       Union[int, None] = None  # optional, ignored
+    model_config = ConfigDict(extra="forbid")
+
+    step: int = Field(ge=0, description="Hours since the simulation start")
+    customer: Union[str, int]
+    merchant: Union[str, int]
+    age: Age
+    gender: Gender
+    category: Category
+    amount: float = Field(ge=0, le=1_000_000)
+    zipcodeOri: int = 28007
+    zipMerchant: int = 28007
+    fraud: Optional[int] = None  # accepted for replay files, ignored
+
 
 class ScoreOut(BaseModel):
-    fraud_flag:  bool
+    fraud_flag: bool
     probability: float
 
+
 # ------------------------------------------------------------------
+class FeatureState:
+    """Rolling per customer / merchant state used to build features."""
+
+    def __init__(self, snapshot: Optional[dict] = None):
+        self.lock = threading.Lock()
+        self.reset(snapshot)
+
+    def reset(self, snapshot: Optional[dict] = None):
+        s = snapshot or {}
+        self.as_of_step = s.get("as_of_step")
+        self.cust_codes: Dict[str, int] = s.get("customer_codes", {})
+        self.merch_codes: Dict[str, int] = s.get("merchant_codes", {})
+        self.cust_cnt: Dict[int, int] = defaultdict(int, {int(k): v for k, v in s.get("cust_cnt", {}).items()})
+        self.merch_cnt: Dict[int, int] = defaultdict(int, {int(k): v for k, v in s.get("merch_cnt", {}).items()})
+        self.pair_cnt: Dict[Tuple[int, int], int] = defaultdict(int)
+        for k, v in s.get("pair_cnt", {}).items():
+            a, b = k.split("|")
+            self.pair_cnt[(int(a), int(b))] = v
+        self.last_step: Dict[int, int] = {int(k): v for k, v in s.get("last_step", {}).items()}
+        self.buf: Dict[int, Deque[Tuple[int, float]]] = defaultdict(lambda: deque(maxlen=500))
+        for k, rows in s.get("cust_buf", {}).items():
+            self.buf[int(k)].extend((int(st), float(a)) for st, a in rows)
+
+    @staticmethod
+    def _key(x: Union[str, int]) -> str:
+        return str(x).strip().strip("'")
+
+    def features(self, tx: Txn) -> Dict[str, float]:
+        cust = self.cust_codes.get(self._key(tx.customer), -1)
+        merch = self.merch_codes.get(self._key(tx.merchant), -1)
+        step = tx.step
+
+        with self.lock:
+            buf = self.buf[cust]
+            buf.append((step, tx.amount))
+            while buf and buf[0][0] <= step - 24:
+                buf.popleft()
+            amounts = np.array([a for _, a in buf])
+            sd = amounts.std(ddof=1) if len(amounts) > 1 else 0.0
+            z24 = float((tx.amount - amounts.mean()) / sd) if sd > 0 else 0.0
+            cnt_1h = sum(1 for s, _ in buf if s > step - 1)
+
+            prev = self.last_step.get(cust)
+            tslast = float((step - prev) * 3600) if prev is not None else 0.0
+            self.last_step[cust] = step
+
+            pair = self.pair_cnt[(cust, merch)]
+            self.pair_cnt[(cust, merch)] += 1
+            self.cust_cnt[cust] += 1
+            self.merch_cnt[merch] += 1
+            cust_n, merch_n = self.cust_cnt[cust], self.merch_cnt[merch]
+
+        row = {
+            "step": step, "customer": cust, "merchant": merch, "amount": tx.amount,
+            "zipcodeOri": tx.zipcodeOri, "zipMerchant": tx.zipMerchant,
+            "time_since_last_txn": tslast,
+            "is_night_txn": int(step % 24 < 6),
+            "txn_count_1h": cnt_1h,
+            "txn_amount_sum_24h": float(amounts.sum()),
+            "amount_zscore_24h": z24,
+            "pair_txn_count_sofar": pair,
+            "is_first_interaction": int(pair == 0),
+            "cust_txn_count_sofar": cust_n,
+            "merch_txn_count_sofar": merch_n,
+            f"age_{tx.age}": 1, f"gender_{tx.gender}": 1, f"category_{tx.category}": 1,
+        }
+        return row
+
+    def vector(self, tx: Txn) -> np.ndarray:
+        row = self.features(tx)
+        return np.array([row.get(c, 0.0) for c in FEATURES], dtype=float)
+
+
+def _load_snapshot() -> Optional[dict]:
+    return json.loads(STATE_PATH.read_text()) if STATE_PATH.exists() else None
+
+
+STATE = FeatureState(_load_snapshot())
+
+# ------------------------------------------------------------------
+app = FastAPI(title="BankSim Fraud API", version=__version__)
+
+
+@app.middleware("http")
+async def server_timing(request: Request, call_next):
+    """Expose in-container processing time so latency can be split into
+    network time and model time when measured from outside."""
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Process-Time-Ms"] = f"{(time.perf_counter() - t0) * 1000:.2f}"
+    return response
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "version": __version__,
+        "models_loaded": len(boosters),
+        "threshold": round(THRESHOLD, 4),
+        "state_as_of_step": STATE.as_of_step,
+        "known_customers": len(STATE.cust_codes),
+        "known_merchants": len(STATE.merch_codes),
+    }
+
+
 @app.get("/alive")
 def alive():
     return {"status": "ok"}
 
-# ------------------------------------------------------------------
-def update_state_and_features(tx: Txn) -> pd.Series:
-    """Return one row with *all* engineered features (39 cols)."""
-    cust  = _hash_id(tx.customer)
-    merch = _hash_id(tx.merchant)
-    step  = tx.step
-    ts    = EPOCH + timedelta(hours=step)
 
-    # rolling buffer per customer (24 h window)
-    buf = _cust_buf[cust]
-    buf.append((ts, tx.amount))
-    while buf and buf[0][0] < ts - timedelta(hours=24):
-        buf.popleft()
-
-    # 1-hour metrics
-    cnt_1h  = sum(1 for t, _ in buf if t >= ts - timedelta(hours=1))
-    sum_24h = sum(a for _, a in buf)
-
-    # z-score
-    amounts = [a for _, a in buf]
-    mu, sd  = (np.mean(amounts), np.std(amounts)) if amounts else (0.0, 1.0)
-    z24     = (tx.amount - mu) / sd if sd > 0 else 0.0
-
-    # time since last txn
-    tslast = (ts - _last_ts.get(cust, ts)).total_seconds() if cust in _last_ts else 0.0
-    _last_ts[cust] = ts
-
-    # relational counts
-    pair_key = (cust, merch)
-    pair_cnt = _pair_cnt[pair_key]
-    _pair_cnt[pair_key] += 1
-    _cust_cnt[cust]  += 1
-    _merch_cnt[merch] += 1
-
-    row = {
-        # raw columns
-        "step": step,
-        "customer": cust,
-        "merchant": merch,
-        "amount": tx.amount,
-        "zipcodeOri": tx.zipcodeOri,
-        "zipMerchant": tx.zipMerchant,
-        # engineered
-        "time_since_last_txn": tslast,
-        "is_night_txn": int(ts.hour < 6),
-        "txn_count_1h": cnt_1h,
-        "txn_amount_sum_24h": sum_24h,
-        "amount_zscore_24h": z24,
-        "pair_txn_count_sofar": pair_cnt,
-        "is_first_interaction": int(pair_cnt == 0),
-        "cust_txn_count_sofar": _cust_cnt[cust],
-        "merch_txn_count_sofar": _merch_cnt[merch],
-        # one-hots (initialised to 0, set to 1 where applicable)
-    }
-    row[f"age_{tx.age}"]        = 1
-    row[f"gender_{tx.gender}"]  = 1
-    row[f"category_{tx.category}"] = 1
-
-    return pd.Series(row)
-
-# ------------------------------------------------------------------
 @app.post("/score", response_model=ScoreOut)
 def score(txn: Txn):
-    # 1. engineer full feature row
-    row = update_state_and_features(txn)
-
-    # 2. pad & order
-    for col in FEATURES:
-        if col not in row:
-            row[col] = 0.0
-    vec = row[FEATURES].to_numpy(dtype=float)
-
-    # 3. classify
-    label, prob = classify(boosters, THRESHOLD, vec)
+    label, prob = classify(boosters, THRESHOLD, STATE.vector(txn))
     return {"fraud_flag": bool(label), "probability": round(prob, 6)}

@@ -1,0 +1,7 @@
+# Runtime dependencies for the scoring API container only (pinned).
+# The full research environment (training, SDV, dashboard) is in requirements.txt.
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+pydantic==2.11.4
+lightgbm==4.6.0
+numpy==2.2.6

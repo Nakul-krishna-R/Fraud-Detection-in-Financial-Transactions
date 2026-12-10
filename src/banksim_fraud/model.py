@@ -3,12 +3,10 @@ from pathlib import Path
 import lightgbm as lgb
 from typing import List
 from .config import MODEL_DIR, DEFAULT_THRESHOLD, NUM_MODELS, UNDERSAMPLE_RATIO
-from imblearn.under_sampling import RandomUnderSampler
-from sklearn.metrics import precision_recall_curve
-from .features import feature_list
 
 # ----------------------------------------------------------------
 def train_ensemble(X, y, ratio=UNDERSAMPLE_RATIO, n_models=NUM_MODELS) -> List[lgb.Booster]:
+    from imblearn.under_sampling import RandomUnderSampler  # training only
     boosters = []
     for k in range(n_models):
         rus = RandomUnderSampler(sampling_strategy=ratio, random_state=200+k)
@@ -22,6 +20,7 @@ def train_ensemble(X, y, ratio=UNDERSAMPLE_RATIO, n_models=NUM_MODELS) -> List[l
 
 # ----------------------------------------------------------------
 def choose_threshold(boosters, X_val, y_val, min_precision=0.90):
+    from sklearn.metrics import precision_recall_curve  # training only
     proba = np.mean([b.predict(X_val) for b in boosters], axis=0)
     prec, rec, thr = precision_recall_curve(y_val, proba)
     idx  = np.where(prec >= min_precision)[0]

@@ -1,0 +1,9 @@
+{
+  "url": "http://localhost:8011",
+  "requests": 100,
+  "first_request_ms": 18.1,
+  "client_median_ms": 2.5,
+  "client_p95_ms": 3.0,
+  "server_median_ms": 1.56,
+  "server_p95_ms": 1.95
+}

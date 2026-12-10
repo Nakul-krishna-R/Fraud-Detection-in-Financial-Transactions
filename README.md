@@ -33,6 +33,7 @@ This project builds, tunes, and evaluates multiple machine learning models for c
     * [Feature Importance](#feature-importance)
     * [Gain-Based Feature Importance](#gain-based-feature-importance)
 7. [Scoring API](#scoring-api)
+    * [Cloud Deployment (Azure Container Apps)](#cloud-deployment-azure-container-apps)
 8. [Real-Time Working POC](#real-time-working-poc)
 9. [Synthetic Data Generation](#synthetic-data-generation)
 10. [Dashboard](#dashboard)
@@ -436,6 +437,108 @@ Example request:
 ![post.png](assets%2Fimages%2Fpost_request.png)
 
 Models are loaded from the `models/` directory. Feature validation is performed using `features.json`. The system supports sub-10ms latency (95th percentile).
+
+---
+
+## Cloud Deployment (Azure Container Apps)
+
+> This fork adds a containerised, tested deployment of the scoring API. The model, features and research are the original team's work (Mani Jose and Nakul Krishna R, UCD ACM40960); the cloud work, serving fixes and tests in this section are by Nakul Krishna R.
+
+[![ci](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
+
+### Architecture
+
+```mermaid
+flowchart LR
+    dev[git push] --> gha[GitHub Actions<br/>pytest, docker build,<br/>container smoke test]
+    gha -->|image| reg[(Azure Container Registry<br/>or ghcr.io)]
+    reg --> aca[Azure Container Apps<br/>North Europe, 0 to 1 replica]
+    client[Client] -->|HTTPS POST /score| aca
+    subgraph container[Container: FastAPI + uvicorn]
+        api[Validation<br/>pydantic] --> feat[Feature state<br/>seeded from serving_state.json] --> model[5 x LightGBM boosters<br/>mean probability, threshold 0.737]
+    end
+    aca --- container
+```
+
+### What changed in the serving code, and why
+
+Replaying the out of time test window (118,638 transactions after the 80th percentile of `step`, 1,280 frauds) through the original API feature code showed that the deployed service did not reproduce the training features:
+
+| Scoring path | AUPRC | AUROC | Flagged at threshold |
+|---|---|---|---|
+| Training features (`features.engineer`) | 0.986 | 1.000 | 1,296 |
+| Original API code, fresh process | 0.685 | 0.985 | 8,530 |
+| Original API code, warmed on all earlier history | 0.738 | 0.989 | 6,828 |
+| New API code, no snapshot | 0.203 | 0.964 | 25 |
+| **New API code, state seeded from snapshot (what the container runs)** | **0.958** | **0.999** | **1,152** |
+
+Reproduce with `python tools/serving_skew_check.py` (needs the BankSim CSV in `data/`).
+
+Causes and fixes:
+
+1. **ID encoding.** Training encodes `customer` and `merchant` as pandas category codes (0 to 49 for merchants); the API used 32 bit MD5 hashes. `merchant` is the third most important feature by gain. The API now maps IDs to the training codes; unseen IDs get code -1.
+2. **Counters starting at zero.** `merch_txn_count_sofar` (second by gain) and the other counters restarted at zero in every new process, which with scale to zero means every cold start. `tools/build_serving_state.py` now writes `models/serving_state.json` (ID maps, counters, last 24 hours per customer) and the API loads it at startup.
+3. **Window boundaries.** The API's 1 hour and 24 hour windows included the boundary hour; pandas `rolling("1h")` excludes it. Fixed, and covered by a parity test against `features.engineer`.
+4. **Input validation.** `age`, `gender` and `category` are now restricted to the values seen in training, `amount` and `step` must be non negative, and unknown fields are rejected (HTTP 422). Previously an unknown category was silently scored as the baseline category.
+
+Two problems sit in the training code, not the API, and are documented rather than fixed here:
+
+* `merch_txn_count_sofar` is computed after sorting by customer, so it counts in customer ID order, not time order (Spearman correlation with `step` within a merchant: 0.005). No live service can reproduce that, which explains most of the remaining gap between 0.986 and 0.958.
+* `amount_zscore_24h` is 0 for every row in training (the `groupby.apply` output is coerced to NaN and filled with 0). The boosters never split on it, so predictions are unaffected. A test guards this.
+* The shipped boosters come from `banksim-train` (`cli.py`), whose "last 20%" validation split is taken after the customer sort, so it is a customer split, not a time split. The out of time AUPRC of 0.958 in the Evaluation section was measured on the model in `tools/model_comparison.py`, which is not the one served.
+
+### How to run
+
+Locally:
+
+```bash
+pip install -r requirements-dev.txt
+PYTHONPATH=src pytest -q
+PYTHONPATH=src uvicorn banksim_fraud.api:app --port 8000
+curl -X POST localhost:8000/score -H 'content-type: application/json' \
+  -d '{"step":180,"customer":"C2113737065","merchant":"M480139044","age":"2","gender":"F","category":"es_health","amount":466.35}'
+```
+
+With Docker:
+
+```bash
+docker build -t fraud-api .
+docker run -p 8000:8000 fraud-api
+```
+
+On Azure (after `az login` and setting a budget alert in Cost Management, Budgets):
+
+```bash
+REGISTRY=acr ./deploy/azure_deploy.sh      # or REGISTRY=ghcr to pull the image CI publishes
+python tools/measure_latency.py https://<fqdn> -n 100 --label azure_warm
+az group delete -n rg-fraud-api --yes --no-wait   # tear down
+```
+
+Endpoints: `POST /score`, `GET /health`, `GET /docs` (OpenAPI). Every response carries an `X-Process-Time-Ms` header with in container processing time.
+
+### Results
+
+| Measurement | Local (uvicorn, same machine) | Azure Container Apps, North Europe |
+|---|---|---|
+| Server side processing, median / p95 | 1.6 ms / 2.0 ms | pending |
+| Client latency over 100 requests, median / p95 | 2.5 ms / 3.0 ms | pending |
+| First request after scale to zero (cold start) | not applicable | pending |
+| App import and model load | about 0.6 s | |
+| Tests | 11 passing | CI badge above |
+
+![Azure health check](assets/images/azure_health.png)
+
+### Cost
+
+Container Apps on the consumption plan includes a monthly free grant per subscription (180,000 vCPU seconds, 360,000 GiB seconds, 2 million requests), and the app scales to zero when idle. Azure Container Registry Basic has no free tier and is billed per day, so for a long running demo the image is pulled from GitHub Container Registry instead (the package must be set to public in GitHub). Delete the resource group when finished.
+
+### Limitations
+
+* **State is in process memory.** It is per replica and resets to the snapshot on every cold start, so `max-replicas` is 1. Production would keep counters in a shared low latency store (for example Redis) or a feature store, and update them from the transaction stream rather than inside the scoring call.
+* **Scoring mutates state.** A retried request is counted twice. A production design would separate "record transaction" from "score transaction" or make requests idempotent with a transaction ID.
+* **The snapshot is static.** It reflects BankSim history up to step 179; requests with a `step` earlier than that produce negative time gaps.
+* **Synthetic data.** BankSim fraud is concentrated in a few merchants and categories, which is why scores are so high. These numbers say nothing about real card fraud.
+* **No authentication or rate limiting** on the public endpoint. It is a demo; production would sit behind API Management or require a key.
 
 ---
 
