@@ -7,18 +7,21 @@ from .config import DEFAULT_THRESHOLD
 def cli(): ...
 
 # ----------------------------------------------------------------
-@cli.command(help="Train ensemble and save to models/")
+@cli.command(help="Train ensemble with a time split and save to models/")
 @click.argument("csv", type=click.Path(exists=True))
 def train(csv):
+    # Same procedure as tools/train_time_split.py (no_step variant):
+    # train on step <= q70, pick the threshold on (q70, q80], report test > q80.
+    from .model import time_split, evaluate, predict_batch
     df = engineer(pd.read_csv(csv))
-    X, y = df[feature_list(df)], df["fraud"].astype(int)
-
-    # simple chronological split: last 20 % rows for validation
-    split = int(len(df) * 0.8)
-    boosters = train_ensemble(X.iloc[:split], y.iloc[:split])
-    thr = choose_threshold(boosters, X.iloc[split:], y.iloc[split:])
-    save(boosters, thr)
-    click.echo(f"✅ ensemble saved. threshold = {thr:.3f}")
+    feats = [c for c in feature_list(df) if c != "step"]
+    X, y = df[feats].to_numpy(dtype=float), df["fraud"].astype(int).to_numpy()
+    tr, va, te, _, _ = time_split(df)
+    boosters = train_ensemble(X[tr], y[tr])
+    thr = choose_threshold(boosters, X[va], y[va])
+    test = evaluate(y[te], predict_batch(boosters, X[te]), thr)
+    save(boosters, thr, features=feats, metrics={"test": test})
+    click.echo(f"ensemble saved. threshold = {thr:.3f}, test AUPRC = {test['auprc']}")
 
 # ----------------------------------------------------------------
 @cli.command(help="Score a single JSON row on stdin or --file")
