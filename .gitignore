@@ -66,3 +66,6 @@ yarn-error.log*
 *.pem
 
 *:Zone.Identifier
+# Windows download metadata
+*:Zone.Identifier
+*Zone.Identifier
