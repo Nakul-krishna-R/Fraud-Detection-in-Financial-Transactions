@@ -1,0 +1,10 @@
+{
+  "url": "https://fraud-api.kindfield-797d95ac.northeurope.azurecontainerapps.io",
+  "requests": 100,
+  "first_request_ms": 23423.5,
+  "client_median_ms": 12.1,
+  "client_p95_ms": 57.8,
+  "server_median_ms": 2.81,
+  "server_p95_ms": 6.43,
+  "measured_from": "laptop in Dublin, 2026-12-13, after the app had scaled to zero"
+}

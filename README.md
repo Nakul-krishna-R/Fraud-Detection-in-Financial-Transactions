@@ -533,15 +533,17 @@ Endpoints: `POST /score`, `GET /health`, `GET /docs` (OpenAPI). Every response c
 
 ### Results
 
-| Measurement | Local (uvicorn, same machine) | Azure Container Apps, North Europe |
+| Measurement | Local (uvicorn, same machine) | Azure Container Apps, North Europe (measured 13 December 2026) |
 |---|---|---|
-| Server side processing, median / p95 | 1.7 ms / 2.2 ms | pending |
-| Client latency over 100 requests, median / p95 | 2.7 ms / 3.5 ms | pending |
-| First request after scale to zero (cold start) | not applicable | pending |
+| Server side processing, median / p95 | 1.7 ms / 2.2 ms | 2.8 ms / 6.2 ms |
+| Client latency over 100 requests, median / p95 | 2.7 ms / 3.5 ms | 11.6 ms / 16.6 ms (from a laptop in Dublin) |
+| First request after scale to zero (cold start) | not applicable | 23.4 s (one measurement) |
 | App import and model load | about 0.6 s | |
 | Tests | 12 passing | CI badge above |
 
-![Azure health check](assets/images/azure_health.png)
+Live endpoint: https://fraud-api.kindfield-797d95ac.northeurope.azurecontainerapps.io/docs (scales to zero, so the first request after a quiet period takes about 20 seconds; the demo may be taken down when the free credit ends).
+
+Most of the warm latency is network: the model itself takes under 3 ms inside the container. The cold start is dominated by pulling the 548 MB image and starting the container; a slimmer image or one always on replica (`min-replicas 1`, billed continuously) would reduce it.
 
 ### Cost
 
